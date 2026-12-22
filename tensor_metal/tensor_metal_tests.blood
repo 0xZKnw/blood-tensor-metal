@@ -1,0 +1,777 @@
+namespace tensor_metal
+
+priv fn pattern(n: u64, seed: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let q = (i * 37 + seed * 53 + i * i * 11 + 7) % 41
+        let val = (q.to_i64() - 20).to_f32() * 0.125f32
+        v.push(val)
+    }
+    v
+}
+
+priv fn cpu_gemm(
+    a: [f32],
+    b: [f32],
+    c0: [f32],
+    m: u64,
+    k: u64,
+    n: u64,
+    trans_b: bool,
+    alpha: f32,
+    beta: f32,
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(m * n)
+    for i in 0..m {
+        for j in 0..n {
+            let acc = 0.0f64
+            for p in 0..k {
+                let av = a[i * k + p].to_f64()
+                let bv = if trans_b {
+                    b[j * k + p].to_f64()
+                } else {
+                    b[p * n + j].to_f64()
+                }
+                acc = acc + av * bv
+            }
+            let mixed = alpha.to_f64() * acc + beta.to_f64() * c0[i * n + j].to_f64()
+            out.push(mixed.to_f32())
+        }
+    }
+    out
+}
+
+priv fn cpu_softmax(x: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(rows * cols)
+    for r in 0..rows {
+        let base = r * cols
+        let mx = x[base].to_f64()
+        for c in 1..cols {
+            let v = x[base + c].to_f64()
+            if v > mx {
+                mx = v
+            }
+        }
+        let sum = 0.0f64
+        for c in 0..cols {
+            sum = sum + std.f64.exp(x[base + c].to_f64() - mx)
+        }
+        for c in 0..cols {
+            let e = std.f64.exp(x[base + c].to_f64() - mx) / sum
+            out.push(e.to_f32())
+        }
+    }
+    out
+}
+
+priv fn assert_close(got: [f32], want: [f32], tol: f32) needs { std.test.Asserts } {
+    assert got.len() == want.len()
+    for i in 0..got.len() {
+        let diff = (got[i] - want[i]).abs()
+        let mag = if want[i].abs() > 1.0f32 { want[i].abs() } else { 1.0f32 }
+        assert diff <= tol * mag
+    }
+}
+
+priv fn read_f32s(buf: metal.Buffer, n: u64) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(0.0f32)
+    }
+    buf.read_f32(0, mut out)?
+    out
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(0.0f32)
+    }
+    out
+}
+
+priv fn check_gemm(
+    dev: metal.Device,
+    q: metal.Queue,
+    kernels: Kernels,
+    m: u64,
+    k: u64,
+    n: u64,
+    trans_b: bool,
+    alpha: f32,
+    beta: f32,
+) needs { metal.MetalSys, std.test.Asserts } fails { metal.Error } {
+    let a = pattern(m * k, 1 + m + 3 * k)
+    let b = pattern(k * n, 2 + k + 5 * n)
+    let c0 = pattern(m * n, 3 + m + 7 * n)
+    let ba = dev.new_buffer(m * k * 4)?
+    defer ba.close()
+    let bb = dev.new_buffer(k * n * 4)?
+    defer bb.close()
+    let bc = dev.new_buffer(m * n * 4)?
+    defer bc.close()
+    ba.write_f32(0, a)?
+    bb.write_f32(0, b)?
+    bc.write_f32(0, c0)?
+    let g = Gemm.new(m, k, n, trans_b)?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    kernels.gemm(enc, ba, bb, bc, g, alpha, beta)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let got = read_f32s(bc, m * n)?
+    let want = cpu_gemm(a, b, c0, m, k, n, trans_b, alpha, beta)
+    assert_close(got, want, 0.0002f32)
+}
+
+priv fn check_softmax(
+    dev: metal.Device,
+    q: metal.Queue,
+    kernels: Kernels,
+    x: [f32],
+    rows: u64,
+    cols: u64,
+) needs { metal.MetalSys, std.test.Asserts } fails { metal.Error } {
+    assert x.len() >= rows * cols
+    let bx = dev.new_buffer(rows * cols * 4)?
+    defer bx.close()
+    let by = dev.new_buffer(rows * cols * 4)?
+    defer by.close()
+    bx.write_f32(0, x)?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    kernels.softmax(enc, bx, by, rows, cols)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let got = read_f32s(by, rows * cols)?
+    let want = cpu_softmax(x, rows, cols)
+    assert_close(got, want, 0.00002f32)
+    for r in 0..rows {
+        let sum = 0.0f32
+        for c in 0..cols {
+            let v = got[r * cols + c]
+            assert v >= 0.0f32
+            sum = sum + v
+        }
+        assert (sum - 1.0f32).abs() <= 0.00005f32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_no_alloc(
+    enc: metal.Encoder,
+    kernels: Kernels,
+    ga: metal.Buffer,
+    gb: metal.Buffer,
+    gc: metal.Buffer,
+    sx: metal.Buffer,
+    sy: metal.Buffer,
+    sz: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    kernels.gemm(enc, ga, gb, gc, Gemm.new(3, 5, 7, false)?, 1.25f32, 0.5f32)?
+    kernels.matmul(enc, ga, gb, gc, 3, 5, 7)?
+    kernels.matmul_transposed_b(enc, ga, gb, gc, 3, 5, 7)?
+    kernels.add(enc, sx, sy, sz, 8)?
+    kernels.softmax(enc, sx, sz, 2, 4)?
+}
+
+test "host matmul convenience matches independent CPU on odd shapes" {
+    provide { metal.MetalSys } {
+        let shapes: [(u64, u64, u64); 7] = [
+            (1, 1, 1),
+            (1, 7, 1),
+            (3, 5, 7),
+            (17, 19, 23),
+            (31, 33, 17),
+            (33, 9, 65),
+            (48, 64, 32),
+        ]
+        for idx in 0..shapes.len() {
+            let (m, k, n) = shapes[idx]
+            let a = pattern(m * k, 10 + idx)
+            let b = pattern(k * n, 20 + idx)
+            let c0 = zeros(m * n)
+            let got = matmul(a, b, m, k, n)?
+            let want = cpu_gemm(a, b, c0, m, k, n, false, 1.0f32, 0.0f32)
+            assert_close(got, want, 0.0002f32)
+        }
+        // Longer input slices are accepted; only m*k and k*n values are used.
+        let a = pattern(4, 31)
+        let b = pattern(9, 32)
+        let got = matmul(a, b, 2, 2, 3)?
+        let c0: [f32; 6] = [0.0; 6]
+        let want = cpu_gemm(a, b, c0, 2, 2, 3, false, 1.0f32, 0.0f32)
+        assert_close(got, want, 0.0002f32)
+    }
+}
+
+test "tiled GEMM matches CPU across odd shapes, transposed RHS and alpha/beta" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = Kernels.new(dev)?
+        defer kernels.close()
+
+        // m, k, n, trans_b, alpha, beta
+        check_gemm(dev, q, kernels, 1, 1, 1, false, 1.0f32, 0.0f32)?
+        check_gemm(dev, q, kernels, 3, 5, 7, false, 1.0f32, 0.0f32)?
+        check_gemm(dev, q, kernels, 17, 19, 23, false, 1.0f32, 0.0f32)?
+        check_gemm(dev, q, kernels, 17, 19, 23, true, 1.0f32, 0.0f32)?
+        check_gemm(dev, q, kernels, 31, 33, 17, true, 1.0f32, 0.0f32)?
+        check_gemm(dev, q, kernels, 32, 16, 32, false, 1.0f32, 0.0f32)?
+        check_gemm(dev, q, kernels, 33, 9, 65, true, 0.5f32, -1.0f32)?
+        check_gemm(dev, q, kernels, 31, 33, 17, false, -2.5f32, 0.75f32)?
+        check_gemm(dev, q, kernels, 1, 257, 3, false, 1.0f32, 0.0f32)?
+        check_gemm(dev, q, kernels, 5, 3, 257, true, 1.0f32, 0.0f32)?
+        check_gemm(dev, q, kernels, 64, 48, 40, true, 2.0f32, 0.0f32)?
+        check_gemm(dev, q, kernels, 7, 10, 9, false, 0.0f32, 1.5f32)?
+        check_gemm(dev, q, kernels, 4, 5, 6, true, -1.0f32, 0.0f32)?
+        // beta == 0 must ignore finite garbage in C.
+        check_gemm(dev, q, kernels, 9, 11, 13, false, 3.0f32, 0.0f32)?
+    }
+}
+
+test "matmul methods and oversized buffers work inside a caller-owned encoder" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = Kernels.new(dev)?
+        defer kernels.close()
+
+        let m = 19u64
+        let k = 23u64
+        let n = 11u64
+        let a = pattern(m * k, 41)
+        let b = pattern(k * n, 42)
+        // Deliberately oversized output buffer: only the first m*n elements matter.
+        let ba = dev.new_buffer(m * k * 4)?
+        defer ba.close()
+        let bb = dev.new_buffer(k * n * 4)?
+        defer bb.close()
+        let bc = dev.new_buffer((m * n + 7) * 4)?
+        defer bc.close()
+        ba.write_f32(0, a)?
+        bb.write_f32(0, b)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        kernels.matmul(enc, ba, bb, bc, m, k, n)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = read_f32s(bc, m * n)?
+        let want = cpu_gemm(a, b, zeros(m * n), m, k, n, false, 1.0f32, 0.0f32)
+        assert_close(got, want, 0.0002f32)
+
+        // Transposed RHS method: A is 13x7, B is 29x7 (so C is 13x29).
+        let mt = 13u64
+        let kt = 7u64
+        let nt = 29u64
+        let at = pattern(mt * kt, 43)
+        let bt = pattern(nt * kt, 44)
+        let bat = dev.new_buffer(mt * kt * 4)?
+        defer bat.close()
+        let bbt = dev.new_buffer(nt * kt * 4)?
+        defer bbt.close()
+        let bct = dev.new_buffer(mt * nt * 4)?
+        defer bct.close()
+        bat.write_f32(0, at)?
+        bbt.write_f32(0, bt)?
+        let cb2 = q.new_command_buffer()?
+        defer cb2.close()
+        let enc2 = cb2.compute_encoder()?
+        defer enc2.close()
+        kernels.matmul_transposed_b(enc2, bat, bbt, bct, mt, kt, nt)?
+        enc2.end()?
+        cb2.commit()?
+        cb2.wait()?
+        let gott = read_f32s(bct, mt * nt)?
+        let wantt = cpu_gemm(at, bt, zeros(mt * nt), mt, kt, nt, true, 1.0f32, 0.0f32)
+        assert_close(gott, wantt, 0.0002f32)
+    }
+}
+
+test "elementwise add matches CPU for odd counts and boundary sizes" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = Kernels.new(dev)?
+        defer kernels.close()
+        let counts: [u64; 8] = [1, 7, 31, 255, 256, 257, 1000, 1025]
+        for idx in 0..counts.len() {
+            let count = counts[idx]
+            let a = pattern(count, 50 + idx)
+            let b = pattern(count, 60 + idx)
+            let ba = dev.new_buffer(count * 4)?
+            defer ba.close()
+            let bb = dev.new_buffer(count * 4)?
+            defer bb.close()
+            let bc = dev.new_buffer(count * 4)?
+            defer bc.close()
+            ba.write_f32(0, a)?
+            bb.write_f32(0, b)?
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            kernels.add(enc, ba, bb, bc, count)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            let got = read_f32s(bc, count)?
+            for i in 0..count {
+                let want = a[i] + b[i]
+                assert got[i] == want
+            }
+        }
+    }
+}
+
+test "softmax matches CPU across odd widths and extreme logits" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = Kernels.new(dev)?
+        defer kernels.close()
+
+        // rows, cols, seed
+        let shapes: [(u64, u64, u64); 9] = [
+            (1, 1, 1),
+            (3, 5, 2),
+            (11, 3, 3),
+            (4, 255, 4),
+            (3, 256, 5),
+            (2, 257, 6),
+            (3, 513, 7),
+            (5, 32, 8),
+            (2, 1000, 9),
+        ]
+        for idx in 0..shapes.len() {
+            let (rows, cols, seed) = shapes[idx]
+            let x = pattern(rows * cols, seed)
+            check_softmax(dev, q, kernels, x, rows, cols)?
+        }
+
+        // Large logits must not overflow exp: max subtraction keeps the result finite.
+        let rows = 4u64
+        let cols = 17u64
+        let extreme: Vec<f32> = Vec.with_capacity<f32>(rows * cols)
+        for r in 0..rows {
+            for c in 0..cols {
+                let base = if r % 2 == 0 { 1000.0f32 } else { -1000.0f32 }
+                let v = base + (c.to_i64() - 8).to_f32() * 0.25f32
+                extreme.push(v)
+            }
+        }
+        check_softmax(dev, q, kernels, extreme, rows, cols)?
+
+        // One dominant logit per row should approach a one-hot distribution.
+        let hot: Vec<f32> = Vec.with_capacity<f32>(900)
+        for r in 0..3u64 {
+            for c in 0..300u64 {
+                if c == r * 7 + 3 {
+                    hot.push(1000.0f32 + c.to_f32())
+                } else {
+                    hot.push(-1000.0f32)
+                }
+            }
+        }
+        check_softmax(dev, q, kernels, hot, 3, 300)?
+    }
+}
+
+test "one encoder batches GEMM, add and softmax into one command buffer" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = Kernels.new(dev)?
+        defer kernels.close()
+
+        let m = 3u64
+        let k = 5u64
+        let n = 4u64
+        let a = pattern(m * k, 71)
+        let b = pattern(k * n, 72)
+        let bias = pattern(m * n, 73)
+        let ba = dev.new_buffer(m * k * 4)?
+        defer ba.close()
+        let bb = dev.new_buffer(k * n * 4)?
+        defer bb.close()
+        let bc = dev.new_buffer(m * n * 4)?
+        defer bc.close()
+        let bd = dev.new_buffer(m * n * 4)?
+        defer bd.close()
+        let be = dev.new_buffer(m * n * 4)?
+        defer be.close()
+        let bf = dev.new_buffer(m * n * 4)?
+        defer bf.close()
+        ba.write_f32(0, a)?
+        bb.write_f32(0, b)?
+        bd.write_f32(0, bias)?
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        kernels.matmul(enc, ba, bb, bc, m, k, n)?
+        kernels.add(enc, bc, bd, be, m * n)?
+        kernels.softmax(enc, be, bf, m, n)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let prod = cpu_gemm(a, b, zeros(m * n), m, k, n, false, 1.0f32, 0.0f32)
+        let summed: Vec<f32> = Vec.with_capacity<f32>(m * n)
+        for i in 0..(m * n) {
+            summed.push(prod[i] + bias[i])
+        }
+        let want = cpu_softmax(summed, m, n)
+        let got = read_f32s(bf, m * n)?
+        assert_close(got, want, 0.00002f32)
+    }
+}
+
+test "invalid dimensions are rejected" {
+    let bad_zero_m = try {
+        let _ = Gemm.new(0, 3, 4, false)?
+        false
+    } catch { metal.Error { message } => message.contains("positive") }
+    assert bad_zero_m
+    let bad_zero_k = try {
+        let _ = Gemm.new(3, 0, 4, true)?
+        false
+    } catch { metal.Error { message } => message.contains("positive") }
+    assert bad_zero_k
+    let bad_zero_n = try {
+        let _ = Gemm.new(3, 4, 0, false)?
+        false
+    } catch { metal.Error { message } => message.contains("positive") }
+    assert bad_zero_n
+    let overflow_mk = try {
+        let _ = Gemm.new(65536, 65536, 1, false)?
+        false
+    } catch { metal.Error { message } => message.contains("indexing") }
+    assert overflow_mk
+    let overflow_kn = try {
+        let _ = Gemm.new(1, 65536, 65536, true)?
+        false
+    } catch { metal.Error { message } => message.contains("indexing") }
+    assert overflow_kn
+    let overflow_mn = try {
+        let _ = Gemm.new(65536, 1, 65536, false)?
+        false
+    } catch { metal.Error { message } => message.contains("indexing") }
+    assert overflow_mn
+    let huge_dim = try {
+        let _ = Gemm.new(4294967296, 1, 1, false)?
+        false
+    } catch { metal.Error { message } => message.contains("indexing") }
+    assert huge_dim
+    // Largest legal dimension pair constructs without overflow.
+    let edge_ok = try {
+        let _ = Gemm.new(4294967295, 1, 1, false)?
+        true
+    } catch { metal.Error { .. } => false }
+    assert edge_ok
+}
+
+test "GEMM buffer length checks fail before encoding and leave encoder usable" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = Kernels.new(dev)?
+        defer kernels.close()
+
+        let g = Gemm.new(4, 5, 6, false)?
+        let ga = Gemm.new(4, 5, 6, true)?
+        let a_ok = dev.new_buffer(20 * 4)?
+        defer a_ok.close()
+        let b_ok = dev.new_buffer(30 * 4)?
+        defer b_ok.close()
+        let c_ok = dev.new_buffer(24 * 4)?
+        defer c_ok.close()
+        let a_short = dev.new_buffer(20 * 4 - 1)?
+        defer a_short.close()
+        let b_short = dev.new_buffer(30 * 4 - 1)?
+        defer b_short.close()
+        let c_short = dev.new_buffer(24 * 4 - 1)?
+        defer c_short.close()
+        let sum_a = dev.new_buffer(5 * 4)?
+        defer sum_a.close()
+        let sum_b = dev.new_buffer(5 * 4)?
+        defer sum_b.close()
+        let sum_c = dev.new_buffer(5 * 4)?
+        defer sum_c.close()
+        let xa: [f32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
+        let xb: [f32; 5] = [10.0, 20.0, 30.0, 40.0, 50.0]
+        sum_a.write_f32(0, xa)?
+        sum_b.write_f32(0, xb)?
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+
+        let a_reject = try {
+            kernels.gemm(enc, a_short, b_ok, c_ok, g, 1.0f32, 0.0f32)?
+            false
+        } catch { metal.Error { message } => message.contains("A buffer too small") }
+        assert a_reject
+        let b_reject = try {
+            kernels.gemm(enc, a_ok, b_short, c_ok, g, 1.0f32, 0.0f32)?
+            false
+        } catch { metal.Error { message } => message.contains("B buffer too small") }
+        assert b_reject
+        let bt_reject = try {
+            kernels.gemm(enc, a_ok, b_short, c_ok, ga, 1.0f32, 0.0f32)?
+            false
+        } catch { metal.Error { message } => message.contains("B buffer too small") }
+        assert bt_reject
+        let c_reject = try {
+            kernels.gemm(enc, a_ok, b_ok, c_short, g, 1.0f32, 0.0f32)?
+            false
+        } catch { metal.Error { message } => message.contains("C buffer too small") }
+        assert c_reject
+
+        // The failed calls must fail before encoding; a valid dispatch still runs.
+        kernels.add(enc, sum_a, sum_b, sum_c, 5)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = read_f32s(sum_c, 5)?
+        for i in 0..5u64 {
+            let want = xa[i] + xb[i]
+            assert got[i] == want
+        }
+    }
+}
+
+test "add and softmax validate counts, shapes and bounds" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = Kernels.new(dev)?
+        defer kernels.close()
+
+        let b16a = dev.new_buffer(16)?
+        defer b16a.close()
+        let b16b = dev.new_buffer(16)?
+        defer b16b.close()
+        let b16c = dev.new_buffer(16)?
+        defer b16c.close()
+        let b15 = dev.new_buffer(15)?
+        defer b15.close()
+        let b80in = dev.new_buffer(80)?
+        defer b80in.close()
+        let b79 = dev.new_buffer(79)?
+        defer b79.close()
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+
+        let zero_count = try {
+            kernels.add(enc, b16a, b16b, b16c, 0)?
+            false
+        } catch { metal.Error { message } => message.contains("count") }
+        assert zero_count
+        let huge_count = try {
+            kernels.add(enc, b16a, b16b, b16c, 4294967296)?
+            false
+        } catch { metal.Error { message } => message.contains("count") }
+        assert huge_count
+        let short_add = try {
+            kernels.add(enc, b16a, b16b, b15, 4)?
+            false
+        } catch { metal.Error { message } => message.contains("too small") }
+        assert short_add
+
+        let zero_rows = try {
+            kernels.softmax(enc, b16a, b16c, 0, 4)?
+            false
+        } catch { metal.Error { message } => message.contains("dimensions") }
+        assert zero_rows
+        let zero_cols = try {
+            kernels.softmax(enc, b16a, b16c, 4, 0)?
+            false
+        } catch { metal.Error { message } => message.contains("dimensions") }
+        assert zero_cols
+        let huge_softmax = try {
+            kernels.softmax(enc, b16a, b16c, 65536, 65536)?
+            false
+        } catch { metal.Error { message } => message.contains("indexing") }
+        assert huge_softmax
+        let short_softmax_in = try {
+            kernels.softmax(enc, b16a, b16c, 4, 5)?
+            false
+        } catch { metal.Error { message } => message.contains("too small") }
+        assert short_softmax_in
+        let short_softmax_out = try {
+            kernels.softmax(enc, b80in, b79, 4, 5)?
+            false
+        } catch { metal.Error { message } => message.contains("too small") }
+        assert short_softmax_out
+
+        // Validation failures left the encoder usable.
+        let xa: [f32; 4] = [2.0, 4.0, 6.0, 8.0]
+        let xb: [f32; 4] = [1.0, 3.0, 5.0, 7.0]
+        b16a.write_f32(0, xa)?
+        b16b.write_f32(0, xb)?
+        kernels.add(enc, b16a, b16b, b16c, 4)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = read_f32s(b16c, 4)?
+        for i in 0..4u64 {
+            assert got[i] == xa[i] + xb[i]
+        }
+    }
+}
+
+test "host matmul rejects bad shapes and short inputs before GPU work" {
+    provide { metal.MetalSys } {
+        let a_ok: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+        let b_ok: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        let a_short: [f32; 3] = [1.0, 2.0, 3.0]
+        let b_short: [f32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
+
+        let bad_a = try {
+            let _ = matmul(a_short, b_ok, 2, 2, 3)?
+            false
+        } catch { metal.Error { message } => message.contains("A input too small") }
+        assert bad_a
+        let bad_b = try {
+            let _ = matmul(a_ok, b_short, 2, 2, 3)?
+            false
+        } catch { metal.Error { message } => message.contains("B input too small") }
+        assert bad_b
+        let bad_shape = try {
+            let _ = matmul(a_ok, b_ok, 0, 2, 3)?
+            false
+        } catch { metal.Error { message } => message.contains("positive") }
+        assert bad_shape
+        let bad_overflow = try {
+            let _ = matmul(a_ok, b_ok, 65536, 65536, 1)?
+            false
+        } catch { metal.Error { message } => message.contains("indexing") }
+        assert bad_overflow
+    }
+}
+
+test "successful encode path does not allocate Blood heap" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = Kernels.new(dev)?
+        defer kernels.close()
+
+        let ga = dev.new_buffer(15 * 4)?
+        defer ga.close()
+        let gb = dev.new_buffer(35 * 4)?
+        defer gb.close()
+        let gc = dev.new_buffer(21 * 4)?
+        defer gc.close()
+        let sx = dev.new_buffer(8 * 4)?
+        defer sx.close()
+        let sy = dev.new_buffer(8 * 4)?
+        defer sy.close()
+        let sz = dev.new_buffer(8 * 4)?
+        defer sz.close()
+        ga.write_f32(0, zeros(15))?
+        gb.write_f32(0, zeros(35))?
+        gc.write_f32(0, zeros(21))?
+        sy.write_f32(0, zeros(8))?
+        let x: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+        sx.write_f32(0, x)?
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        encode_no_alloc(enc, kernels, ga, gb, gc, sx, sy, sz)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = read_f32s(sz, 8)?
+        for i in 0..8u64 {
+            assert (got[i] - 0.25f32).abs() <= 0.00001f32
+        }
+    }
+}
+
+test "invalid Gemm literals are revalidated before encoding" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let kernels = Kernels.new(dev)?
+        defer kernels.close()
+        let ba = dev.new_buffer(16)?
+        defer ba.close()
+        let bb = dev.new_buffer(16)?
+        defer bb.close()
+        let bc = dev.new_buffer(16)?
+        defer bc.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+
+        let bad_zero = Gemm { m: 0, k: 2, n: 2, trans_b: false }
+        let zero_reject = try {
+            kernels.gemm(enc, ba, bb, bc, bad_zero, 1.0f32, 0.0f32)?
+            false
+        } catch { metal.Error { message } => message.contains("positive") }
+        assert zero_reject
+        let bad_overflow = Gemm { m: 65536, k: 65536, n: 1, trans_b: true }
+        let overflow_reject = try {
+            kernels.gemm(enc, ba, bb, bc, bad_overflow, 1.0f32, 0.0f32)?
+            false
+        } catch { metal.Error { message } => message.contains("indexing") }
+        assert overflow_reject
+
+        // Rejected literals were not encoded; a valid dispatch still runs.
+        let xa: [f32; 2] = [1.5, 2.5]
+        let xb: [f32; 2] = [3.5, 4.5]
+        let ok_a = dev.new_buffer(8)?
+        defer ok_a.close()
+        let ok_b = dev.new_buffer(8)?
+        defer ok_b.close()
+        let ok_c = dev.new_buffer(8)?
+        defer ok_c.close()
+        ok_a.write_f32(0, xa)?
+        ok_b.write_f32(0, xb)?
+        kernels.add(enc, ok_a, ok_b, ok_c, 2)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = read_f32s(ok_c, 2)?
+        assert got[0] == 5.0f32
+        assert got[1] == 7.0f32
+    }
+}

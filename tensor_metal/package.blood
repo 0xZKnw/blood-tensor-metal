@@ -1,0 +1,23 @@
+Package {
+    name: "tensor_metal"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bm_*"] }
+    deps: [
+        Dep {
+            name: "metal"
+            source: .Git {
+                url: "https://github.com/0xZKnw/blood-metal.git"
+                rev: "2025918895c8aafa4c922ef2b42a750bfdf07468"
+                path: "metal"
+            }
+            allow_ffi: true
+        }
+    ]
+    batches: [
+        Batch { name: "tensor_metal", include: ["tensor_metal/*.blood"], exclude: ["tensor_metal/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["tensor_metal/*_tests.blood"] }
+    ]
+}

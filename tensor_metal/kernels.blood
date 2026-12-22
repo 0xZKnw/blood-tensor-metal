@@ -1,0 +1,191 @@
+namespace tensor_metal
+
+// All kernels are FP32, row-major and bounds-checked, so arbitrary positive
+// dimensions work without padding the caller's buffers.
+const TENSOR_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+// Layout matches nine little-endian u32 values written by Kernels.gemm.
+struct GemmParams {
+    uint m;
+    uint n;
+    uint k;
+    uint lda;
+    uint ldb;
+    uint ldc;
+    uint trans_b;
+    uint alpha_bits;
+    uint beta_bits;
+};
+
+struct CountParams {
+    uint count;
+};
+
+struct SoftmaxParams {
+    uint cols;
+};
+
+// 32x32 output tile, BK=16 reduction slices, 16x16 threads each computing a
+// 2x2 micro-tile. Edge tiles are zero-padded on load and guarded on store.
+kernel void gemm_tiled(device const float* A [[buffer(0)]],
+                       device const float* B [[buffer(1)]],
+                       device float* C [[buffer(2)]],
+                       constant GemmParams& p [[buffer(3)]],
+                       uint2 tid [[thread_position_in_threadgroup]],
+                       uint2 bid [[threadgroup_position_in_grid]]) {
+    // 32x16 A tile and 16x32 B tile, padded to reduce bank conflicts.
+    threadgroup float tile_a[32][17];
+    threadgroup float tile_b[16][33];
+
+    const uint tx = tid.x;
+    const uint ty = tid.y;
+    const uint linear = ty * 16u + tx;
+    const uint row_base = bid.y * 32u;
+    const uint col_base = bid.x * 32u;
+    float acc00 = 0.0f;
+    float acc01 = 0.0f;
+    float acc10 = 0.0f;
+    float acc11 = 0.0f;
+
+    // ulong tile counters cannot wrap back below p.k when p.k is near UINT32_MAX.
+    for (ulong k0 = 0ul; k0 < ulong(p.k); k0 += 16ul) {
+        for (uint idx = linear; idx < 512u; idx += 256u) {
+            const uint r = idx / 16u;
+            const uint c = idx - r * 16u;
+            const uint gr = row_base + r;
+            const uint gc = uint(k0) + c;
+            tile_a[r][c] = (gr < p.m && gc < p.k) ? A[gr * p.lda + gc] : 0.0f;
+        }
+        for (uint idx = linear; idx < 512u; idx += 256u) {
+            const uint r = idx / 32u;
+            const uint c = idx - r * 32u;
+            const uint gk = uint(k0) + r;
+            const uint gn = col_base + c;
+            float v = 0.0f;
+            if (gk < p.k && gn < p.n) {
+                if (p.trans_b != 0u) {
+                    // B is stored transposed as n x k row-major.
+                    v = B[gn * p.ldb + gk];
+                } else {
+                    v = B[gk * p.ldb + gn];
+                }
+            }
+            tile_b[r][c] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            const float a0 = tile_a[ty][kk];
+            const float a1 = tile_a[ty + 16u][kk];
+            const float b0 = tile_b[kk][tx];
+            const float b1 = tile_b[kk][tx + 16u];
+            acc00 = fma(a0, b0, acc00);
+            acc01 = fma(a0, b1, acc01);
+            acc10 = fma(a1, b0, acc10);
+            acc11 = fma(a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float alpha = as_type<float>(p.alpha_bits);
+    const float beta = as_type<float>(p.beta_bits);
+    const uint row0 = row_base + ty;
+    const uint row1 = row0 + 16u;
+    const uint col0 = col_base + tx;
+    const uint col1 = col0 + 16u;
+
+    if (row0 < p.m) {
+        if (col0 < p.n) {
+            const uint i = row0 * p.ldc + col0;
+            float v = alpha * acc00;
+            if (beta != 0.0f) {
+                v += beta * C[i];
+            }
+            C[i] = v;
+        }
+        if (col1 < p.n) {
+            const uint i = row0 * p.ldc + col1;
+            float v = alpha * acc01;
+            if (beta != 0.0f) {
+                v += beta * C[i];
+            }
+            C[i] = v;
+        }
+    }
+    if (row1 < p.m) {
+        if (col0 < p.n) {
+            const uint i = row1 * p.ldc + col0;
+            float v = alpha * acc10;
+            if (beta != 0.0f) {
+                v += beta * C[i];
+            }
+            C[i] = v;
+        }
+        if (col1 < p.n) {
+            const uint i = row1 * p.ldc + col1;
+            float v = alpha * acc11;
+            if (beta != 0.0f) {
+                v += beta * C[i];
+            }
+            C[i] = v;
+        }
+    }
+}
+
+kernel void add_vec(device const float* a [[buffer(0)]],
+                    device const float* b [[buffer(1)]],
+                    device float* c [[buffer(2)]],
+                    constant CountParams& p [[buffer(3)]],
+                    uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.count) {
+        return;
+    }
+    c[gid] = a[gid] + b[gid];
+}
+
+// One threadgroup per row. Each thread owns a strided subset of the row's
+// columns; two tree reductions compute max and sum without a fixed column limit.
+kernel void softmax_rows(device const float* x [[buffer(0)]],
+                         device float* y [[buffer(1)]],
+                         constant SoftmaxParams& p [[buffer(2)]],
+                         uint row [[threadgroup_position_in_grid]],
+                         uint lid [[thread_position_in_threadgroup]]) {
+    threadgroup float scratch[256];
+    const uint base = row * p.cols;
+
+    // ulong column counters avoid wrapping back below p.cols near UINT32_MAX.
+    float local_max = -INFINITY;
+    for (ulong c = ulong(lid); c < ulong(p.cols); c += 256ul) {
+        local_max = max(local_max, x[base + uint(c)]);
+    }
+    scratch[lid] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            scratch[lid] = max(scratch[lid], scratch[lid + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float row_max = scratch[0];
+    // Every thread has read row_max before scratch is reused for sums.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float local_sum = 0.0f;
+    for (ulong c = ulong(lid); c < ulong(p.cols); c += 256ul) {
+        local_sum += exp(x[base + uint(c)] - row_max);
+    }
+    scratch[lid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            scratch[lid] += scratch[lid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv_sum = 1.0f / scratch[0];
+    for (ulong c = ulong(lid); c < ulong(p.cols); c += 256ul) {
+        y[base + uint(c)] = exp(x[base + uint(c)] - row_max) * inv_sum;
+    }
+}
+"""

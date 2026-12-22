@@ -1,0 +1,122 @@
+namespace integration
+
+const ERROR_BOUND: f32 = 0.0005f32
+
+priv fn pattern(n: u64, seed: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let q = (i * 37 + seed * 53 + i * i * 11 + 7) % 41
+        let val = (q.to_i64() - 20).to_f32() * 0.125f32
+        v.push(val)
+    }
+    v
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(0.0f32)
+    }
+    out
+}
+
+priv fn check_shape(
+    dev: metal.Device,
+    q: metal.Queue,
+    kernels: tensor_metal.Kernels,
+    label: str,
+    m: u64,
+    k: u64,
+    n: u64,
+) -> f32 needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error, tensor.Error } {
+    let seed = 100u64 + m * 3u64 + k * 5u64 + n * 7u64
+    let a = pattern(m * k, seed)
+    let b = pattern(k * n, seed + 1u64)
+
+    // Independent CPU path from the sibling tensor package.
+    let ta = tensor.from_f32([m, k], a)?
+    let tb = tensor.from_f32([k, n], b)?
+    let prod = ta.matmul(tb)?
+    let cpu = prod.softmax()?
+    let want = cpu.values()
+
+    // GPU path: one encoder chains matmul -> softmax through device buffers.
+    let ba = dev.new_buffer(m * k * 4)?
+    defer ba.close()
+    let bb = dev.new_buffer(k * n * 4)?
+    defer bb.close()
+    let bc = dev.new_buffer(m * n * 4)?
+    defer bc.close()
+    let bd = dev.new_buffer(m * n * 4)?
+    defer bd.close()
+    ba.write_f32(0, a)?
+    bb.write_f32(0, b)?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    kernels.matmul(enc, ba, bb, bc, m, k, n)?
+    kernels.softmax(enc, bc, bd, m, n)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let got: Vec<f32> = zeros(m * n)
+    bd.read_f32(0, mut got)?
+
+    let max_err = 0.0f32
+    for i in 0..(m * n) {
+        let g = got[i]
+        let w = want[i]
+        if !g.is_finite() || !w.is_finite() {
+            fail metal.Error { message: "integration produced a non-finite value" }
+        }
+        let d = (g - w).abs()
+        if d > max_err {
+            max_err = d
+        }
+    }
+    if !(max_err <= ERROR_BOUND) {
+        fail metal.Error { message: "integration max absolute error exceeded bound" }
+    }
+    std.sys.Stdio.eprintln("$label m=$m k=$k n=$n max_finite_abs_err=$max_err bound=$ERROR_BOUND")
+    max_err
+}
+
+priv fn run() needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error, tensor.Error } {
+    let dev = metal.Device.system_default()?
+    defer dev.close()
+    let q = dev.new_queue()?
+    defer q.close()
+    let kernels = tensor_metal.Kernels.new(dev)?
+    defer kernels.close()
+    std.sys.Stdio.eprintln("device=${dev.name()} cpu=tensor.from_f32().matmul().softmax() gpu=tensor_metal Kernels.matmul+Kernels.softmax")
+
+    let e0 = check_shape(dev, q, kernels, "odd", 17, 19, 23)?
+    let e1 = check_shape(dev, q, kernels, "vocab32", 5, 37, 32)?
+    let e2 = check_shape(dev, q, kernels, "odd-wide", 33, 65, 31)?
+    let e3 = check_shape(dev, q, kernels, "vocab32-edge", 1, 3, 32)?
+    let overall = e0
+    if e1 > overall { overall = e1 }
+    if e2 > overall { overall = e2 }
+    if e3 > overall { overall = e3 }
+    std.sys.Stdio.eprintln("integration PASS: 4 shapes, max_finite_abs_err=$overall bound=$ERROR_BOUND")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        let ok = try {
+            run()?
+            true
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("integration metal error: $message")
+                false
+            }
+            tensor.Error { message } => {
+                std.sys.Stdio.eprintln("integration tensor error: $message")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

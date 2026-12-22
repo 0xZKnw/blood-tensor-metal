@@ -1,0 +1,20 @@
+Package {
+    name: "integration"
+    src: "."
+    entry: "integration.main"
+    caps: [.Stdio]
+    ffi: Ffi { symbols: ["bm_*"] }
+    deps: [
+        Dep { name: "tensor" }
+        Dep { name: "tensor_metal", allow_ffi: true }
+        Dep {
+            name: "metal"
+            source: .Git {
+                url: "https://github.com/0xZKnw/blood-metal.git"
+                rev: "2025918895c8aafa4c922ef2b42a750bfdf07468"
+                path: "metal"
+            }
+            allow_ffi: true
+        }
+    ]
+}

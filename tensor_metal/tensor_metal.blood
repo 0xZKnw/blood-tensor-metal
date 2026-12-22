@@ -1,0 +1,249 @@
+/// FP32 tensor kernels for Apple Metal: tiled GEMM, elementwise add and
+/// numerically stable last-axis softmax. Operations encode into a caller-owned
+/// `metal.Encoder`; the caller ends the encoder, commits, waits and closes all
+/// resources.
+namespace tensor_metal
+
+const MAX_U32: u64 = 4294967295
+
+/// Validated dense GEMM problem: C = alpha * op(A) * op(B) + beta * C.
+///
+/// A is m x k row-major. B is k x n row-major, or when `trans_b` is set it is
+/// n x k row-major and acts as B^T. C is m x n row-major. Dimensions must be
+/// positive and every element count must fit in a 32-bit grid index.
+@derive(Copy, Eq, Show)
+pub struct Gemm {
+    m: u64,
+    k: u64,
+    n: u64,
+    trans_b: bool,
+}
+
+priv fn validate_gemm(g: Gemm) -> () fails { metal.Error } {
+    if g.m == 0 || g.k == 0 || g.n == 0 {
+        fail metal.Error { message: "GEMM dimensions must be positive" }
+    }
+    if g.m > MAX_U32 || g.k > MAX_U32 || g.n > MAX_U32
+        || g.m > MAX_U32 / g.k || g.k > MAX_U32 / g.n || g.m > MAX_U32 / g.n {
+        fail metal.Error { message: "GEMM dimensions exceed 32-bit element indexing" }
+    }
+}
+
+pub fn Gemm.new(m: u64, k: u64, n: u64, trans_b: bool) -> Gemm fails { metal.Error } {
+    let g = Gemm { m, k, n, trans_b }
+    validate_gemm(g)?
+    g
+}
+
+/// Compile once per device. Holds only reusable compute pipelines.
+pub struct Kernels {
+    gemm_pipe: metal.Pipeline,
+    add_pipe: metal.Pipeline,
+    softmax_pipe: metal.Pipeline,
+}
+
+priv fn pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 256 || p.thread_execution_width() != 32 {
+        p.close()
+        fail metal.Error { message: "tensor_metal requires 32-lane SIMD and 256 threads per group" }
+    }
+    p
+}
+
+/// Compiles the kernel bundle once for a device. Close it after all encoders
+/// that reference its pipelines have finished.
+pub fn Kernels.new(dev: metal.Device) -> Kernels needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(TENSOR_MSL, opts)?
+    defer lib.close()
+    let gemm_pipe = pipeline(dev, lib, "gemm_tiled")?
+    errdefer gemm_pipe.close()
+    let add_pipe = pipeline(dev, lib, "add_vec")?
+    errdefer add_pipe.close()
+    let softmax_pipe = pipeline(dev, lib, "softmax_rows")?
+    Kernels { gemm_pipe, add_pipe, softmax_pipe }
+}
+
+pub fn Kernels.close(move k: Kernels) needs { metal.MetalSys } {
+    k.softmax_pipe.close()
+    k.add_pipe.close()
+    k.gemm_pipe.close()
+}
+
+/// Encode C = alpha * op(A) * op(B) + beta * C using a tiled FP32 GEMM.
+///
+/// Buffers must hold at least m*k, k*n and m*n FP32 elements respectively
+/// (longer buffers are accepted). The RHS is transposed when `g` was built with
+/// `trans_b = true`, in which case B holds n*k elements in n x k row-major
+/// order. When beta is zero, existing C contents are not read. Returns after
+/// appending one dispatch to `enc`; it does not end the encoder or submit.
+pub fn Kernels.gemm(
+    kernels: Kernels,
+    enc: metal.Encoder,
+    a: metal.Buffer,
+    b: metal.Buffer,
+    c: metal.Buffer,
+    g: Gemm,
+    alpha: f32,
+    beta: f32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    validate_gemm(g)?
+    let a_elems = g.m * g.k
+    let b_elems = g.k * g.n
+    let c_elems = g.m * g.n
+    if a.length() < a_elems * 4 {
+        fail metal.Error { message: "GEMM A buffer too small" }
+    }
+    if b.length() < b_elems * 4 {
+        fail metal.Error { message: "GEMM B buffer too small" }
+    }
+    if c.length() < c_elems * 4 {
+        fail metal.Error { message: "GEMM C buffer too small" }
+    }
+    let lda = g.k
+    let ldb = if g.trans_b { g.k } else { g.n }
+    let ldc = g.n
+    let params: [u32; 9] = [
+        g.m.to_u32(),
+        g.n.to_u32(),
+        g.k.to_u32(),
+        lda.to_u32(),
+        ldb.to_u32(),
+        ldc.to_u32(),
+        if g.trans_b { 1u32 } else { 0u32 },
+        alpha.to_bits(),
+        beta.to_bits(),
+    ]
+    enc.set_pipeline(kernels.gemm_pipe)?
+    enc.set_buffers(0, [a.at(0), b.at(0), c.at(0)])?
+    enc.set_u32s(3, params)?
+    enc.dispatch((g.n + 31) / 32, (g.m + 31) / 32, 1, 16, 16, 1)?
+}
+
+/// C = A B for row-major A (m x k), B (k x n) and C (m x n).
+pub fn Kernels.matmul(
+    kernels: Kernels,
+    enc: metal.Encoder,
+    a: metal.Buffer,
+    b: metal.Buffer,
+    c: metal.Buffer,
+    m: u64,
+    k: u64,
+    n: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let g = Gemm.new(m, k, n, false)?
+    kernels.gemm(enc, a, b, c, g, 1.0f32, 0.0f32)?
+}
+
+/// C = A B^T for row-major A (m x k), B (n x k) and C (m x n).
+pub fn Kernels.matmul_transposed_b(
+    kernels: Kernels,
+    enc: metal.Encoder,
+    a: metal.Buffer,
+    b: metal.Buffer,
+    c: metal.Buffer,
+    m: u64,
+    k: u64,
+    n: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let g = Gemm.new(m, k, n, true)?
+    kernels.gemm(enc, a, b, c, g, 1.0f32, 0.0f32)?
+}
+
+/// Elementwise C = A + B over `count` FP32 elements. `count` must be in
+/// 1..4294967295; each buffer must hold at least count * 4 bytes.
+pub fn Kernels.add(
+    kernels: Kernels,
+    enc: metal.Encoder,
+    a: metal.Buffer,
+    b: metal.Buffer,
+    c: metal.Buffer,
+    count: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if count == 0 || count > MAX_U32 {
+        fail metal.Error { message: "add count must be in 1..4294967295" }
+    }
+    if a.length() < count * 4 || b.length() < count * 4 || c.length() < count * 4 {
+        fail metal.Error { message: "add buffer too small" }
+    }
+    let params: [u32; 1] = [count.to_u32()]
+    enc.set_pipeline(kernels.add_pipe)?
+    enc.set_buffers(0, [a.at(0), b.at(0), c.at(0)])?
+    enc.set_u32s(3, params)?
+    enc.dispatch((count + 255) / 256, 1, 1, 256, 1, 1)?
+}
+
+/// Row-wise softmax over the last axis of a row-major rows x cols matrix.
+///
+/// Each row is normalized independently after subtracting its maximum, so
+/// large positive or negative logits do not overflow. `rows` and `cols` must be
+/// positive, and rows * cols must fit in 32-bit element indexing. Both buffers
+/// must hold at least rows * cols * 4 bytes.
+pub fn Kernels.softmax(
+    kernels: Kernels,
+    enc: metal.Encoder,
+    x: metal.Buffer,
+    y: metal.Buffer,
+    rows: u64,
+    cols: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0 || cols == 0 || rows > MAX_U32 || cols > MAX_U32 || rows > MAX_U32 / cols {
+        fail metal.Error { message: "softmax dimensions must be positive and fit 32-bit indexing" }
+    }
+    let elems = rows * cols
+    if x.length() < elems * 4 || y.length() < elems * 4 {
+        fail metal.Error { message: "softmax buffer too small" }
+    }
+    let params: [u32; 1] = [cols.to_u32()]
+    enc.set_pipeline(kernels.softmax_pipe)?
+    enc.set_buffers(0, [x.at(0), y.at(0)])?
+    enc.set_u32s(2, params)?
+    enc.dispatch(rows, 1, 1, 256, 1, 1)?
+}
+
+/// Host convenience: C = A B for row-major FP32 A (m x k) and B (k x n),
+/// returning m*n values. Inputs must hold at least m*k and k*n elements. This
+/// creates and closes its own device, queue, buffers and kernel bundle; use
+/// `Kernels.new` plus `Kernels.matmul` to reuse a bundle.
+pub fn matmul(a: [f32], b: [f32], m: u64, k: u64, n: u64) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    let g = Gemm.new(m, k, n, false)?
+    if a.len() < m * k {
+        fail metal.Error { message: "matmul A input too small" }
+    }
+    if b.len() < k * n {
+        fail metal.Error { message: "matmul B input too small" }
+    }
+    let dev = metal.Device.system_default()?
+    defer dev.close()
+    let q = dev.new_queue()?
+    defer q.close()
+    let kernels = Kernels.new(dev)?
+    defer kernels.close()
+    let ba = dev.new_buffer(m * k * 4)?
+    defer ba.close()
+    let bb = dev.new_buffer(k * n * 4)?
+    defer bb.close()
+    let bc = dev.new_buffer(m * n * 4)?
+    defer bc.close()
+    ba.write_f32(0, a[0..(m * k)])?
+    bb.write_f32(0, b[0..(k * n)])?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    kernels.gemm(enc, ba, bb, bc, g, 1.0f32, 0.0f32)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let out: Vec<f32> = Vec.with_capacity<f32>(m * n)
+    for _ in 0..(m * n) {
+        out.push(0.0f32)
+    }
+    bc.read_f32(0, mut out)?
+    out
+}

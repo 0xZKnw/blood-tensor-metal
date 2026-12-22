@@ -1,0 +1,13 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "metal"
+      url: "https://github.com/0xZKnw/blood-metal.git"
+      version: "0.1.0"
+      commit: "2025918895c8aafa4c922ef2b42a750bfdf07468"
+      hash: "blake3:6103b7c44fbbec62b660307ada1129026186a31fa41e72d3466e73deb13fcf96"
+      path: "metal"
+      allow_ffi: true
+    }
+  ]
+}
